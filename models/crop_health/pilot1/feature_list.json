@@ -1,0 +1,49 @@
+{
+  "pilot": 1,
+  "site": "Cantanhede",
+  "version": "3.0",
+  "features": [
+    "t_med_lag1d",
+    "t_med_lag7d",
+    "t_med_w14_mean",
+    "t_med_w30_mean",
+    "t_med_w60_mean",
+    "t_med_w90_mean",
+    "t_min_w7_mean",
+    "t_min_w14_mean",
+    "t_min_w30_mean",
+    "t_max_w7_mean",
+    "t_max_w14_mean",
+    "t_max_w30_mean",
+    "gdd_inc_w14_sum",
+    "gdd_inc_w30_sum",
+    "gdd_inc_w60_sum",
+    "gdd_inc_w90_sum",
+    "et0_lag1d",
+    "et0_w7_sum",
+    "et0_w14_sum",
+    "prec_w7_sum",
+    "prec_w14_sum",
+    "doy_sin",
+    "doy_cos",
+    "month"
+  ],
+  "n_features": 24,
+  "feature_selection_method": "union of permutation importance (script 13): feature kept if \u22655% of max importance on at least one pilot",
+  "n_features_v1": 28,
+  "n_features_v3": 24,
+  "payload_v1_bytes": 120,
+  "payload_v3_bytes": 104,
+  "shared_set": true,
+  "output": "phenological_stage",
+  "classes": {
+    "0": "dormancy",
+    "1": "growth",
+    "2": "maturation"
+  },
+  "gdd_thresholds": {
+    "base_temp_c": 10.0,
+    "growth_gdd": 150.0,
+    "maturation_gdd": 600.0
+  }
+}

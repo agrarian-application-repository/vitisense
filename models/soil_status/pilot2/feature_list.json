@@ -1,0 +1,50 @@
+{
+  "pilot": 2,
+  "site": "Quinta do Infesto",
+  "features": [
+    "w7_precipita\u00e7\u00e3o_total_sum",
+    "w14_precipita\u00e7\u00e3o_total_sum",
+    "w30_precipita\u00e7\u00e3o_total_sum",
+    "w7_et0_sum",
+    "w7_et0_mean",
+    "w14_et0_sum",
+    "w14_et0_mean",
+    "w30_et0_sum",
+    "w30_et0_mean",
+    "w7_temperatura_med_mean",
+    "w14_temperatura_med_mean",
+    "w7_temperatura_min_mean",
+    "w7_temperatura_max_mean",
+    "w7_humidade_med_mean",
+    "w14_humidade_med_mean",
+    "w7_radiacao_ativa_mean",
+    "w14_radiacao_ativa_mean",
+    "T_soil_lag_1d",
+    "T_soil_lag_2d",
+    "T_soil_lag_7d",
+    "Hum_soil_lag_1d",
+    "Hum_soil_lag_2d",
+    "Hum_soil_lag_7d",
+    "EC_soil_lag_1d",
+    "EC_soil_lag_2d",
+    "EC_soil_lag_7d",
+    "eo_w30_mean_ndvi_mean",
+    "eo_w90_mean_ndvi_mean",
+    "eo_w30_mean_ndmi_mean",
+    "eo_w90_mean_ndmi_mean",
+    "w30_leaf_wetness_sum",
+    "degree_days_last",
+    "doy_sin",
+    "doy_cos"
+  ],
+  "n_features": 34,
+  "regression_targets": [
+    "soil_hum_20_mean"
+  ],
+  "classification_target": "water_status",
+  "water_status_classes": {
+    "-1": "drought (hum < 18.0%)",
+    "0": "optimal (18.0% \u2264 hum \u2264 32.0%)",
+    "+1": "excess_water (hum > 32.0%)"
+  }
+}
