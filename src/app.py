@@ -5,25 +5,28 @@ Testbed 3 — Smart Vineyards and Sustainable Winery Ecosystems
 DATINNOVA S.r.l.
 
 RPi preprocessing container:
-  - Receives daily sensor readings
-  - Computes feature vectors (rolling windows, lags)
-  - Normalises to [0,1] using pre-fitted scaler params
-  - Returns serialised float32 payload ready for NB-IoT transmission
+  - Receives the daily feature values for one pilot site
+  - Normalises them to [0,1] using the min-max parameters fitted at training
+  - Serialises them into the binary NB-IoT payload for satellite inference
 
 No TensorFlow required — numpy only.
 Inference runs on the satellite container (OpenVINO + Myriad X).
+
+Feature order is never decided here: it is taken from feature_list.json, the same
+file used to compile the .unn models, so the vector cannot drift out of alignment
+with the model on board.
 """
 
 import json
-import struct
 import logging
+import os
+import struct
+from datetime import datetime, timezone
 from pathlib import Path
-from datetime import date
-from typing import Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -36,174 +39,204 @@ app = FastAPI(
     title="VITISENSE Preprocessing",
     description=(
         "RPi preprocessing container for VITISENSE. "
-        "Computes and serialises feature vectors for NB-IoT uplink "
+        "Normalises and serialises feature vectors for NB-IoT uplink "
         "to satellite inference (Myriad X / OpenVINO)."
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-MODELS_DIR = Path("/app/models")   # scaler params are here
+MODELS_DIR = Path(os.environ.get("VITISENSE_MODELS_DIR", "/app/models"))
+if not MODELS_DIR.exists():                      # local run from the repo root
+    MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 
-# NB-IoT payload limits
 NBIOT_MAX_BYTES = 200
-HEADER_BYTES    = 8   # pilot_id (2B) + timestamp (4B) + CRC16 (2B)
 
-# Feature counts per model (must match training)
-N_FEATURES_SOIL   = 34
-N_FEATURES_CROP   = 24
+# Payload layout (little-endian), as declared to Sateliot:
+#   byte 0-1     pilot_id    uint16    1 = Cantanhede, 2 = Quinta do Infesto
+#   byte 2-5     timestamp   uint32    epoch UTC, midnight of the feature day
+#   byte 6...    features    float32   N values in [0,1], feature_list.json order
+#   last 2       crc16       uint16    CRC16-CCITT over everything above
+HEADER_BYTES = 6
+CRC_BYTES = 2
 
-# ── Scaler loader ─────────────────────────────────────────────────────────────
+MODEL_SPEC = {
+    "soil": {"dir": "soil_status", "n_features": 34, "payload_bytes": 144},
+    "crop": {"dir": "crop_health", "n_features": 24, "payload_bytes": 104},
+}
 
-def load_scaler(pilot_id: int, model: str) -> dict:
-    """
-    Load min-max scaler parameters from JSON.
-    model: 'soil_status' or 'crop_health'
-    """
-    path = MODELS_DIR / model / f"pilot{pilot_id}" / "feature_scaler_params.json"
+SITES = {1: "Cantanhede", 2: "Quinta do Infesto"}
+
+
+# ── Model artefacts ───────────────────────────────────────────────────────────
+
+def artefact_dir(model: str, pilot_id: int) -> Path:
+    return MODELS_DIR / MODEL_SPEC[model]["dir"] / f"pilot{pilot_id}"
+
+
+def load_feature_list(model: str, pilot_id: int) -> list[str]:
+    """Canonical feature order — the same used to compile the .unn model."""
+    path = artefact_dir(model, pilot_id) / "feature_list.json"
+    if not path.exists():
+        raise FileNotFoundError(f"Feature list not found: {path}")
+    with open(path) as f:
+        names = json.load(f)["features"]
+
+    expected = MODEL_SPEC[model]["n_features"]
+    if len(names) != expected:
+        raise ValueError(
+            f"feature_list.json for {model} pilot{pilot_id} lists {len(names)} "
+            f"features, expected {expected}")
+    return names
+
+
+def load_scaler(model: str, pilot_id: int) -> dict:
+    path = artefact_dir(model, pilot_id) / "feature_scaler_params.json"
     if not path.exists():
         raise FileNotFoundError(f"Scaler not found: {path}")
     with open(path) as f:
         return json.load(f)
 
 
-def load_feature_list(pilot_id: int, model: str) -> list[str]:
-    path = MODELS_DIR / model / f"pilot{pilot_id}" / "feature_list.json"
-    if not path.exists():
-        raise FileNotFoundError(f"Feature list not found: {path}")
-    with open(path) as f:
-        return json.load(f)["features"]
-
-
 # ── Normalisation ─────────────────────────────────────────────────────────────
 
-def normalise(values: dict[str, float], scaler: dict) -> np.ndarray:
+def normalise(values: dict, names: list[str], scaler: dict):
     """
-    Apply min-max normalisation to a dict of feature values.
-    Returns float32 numpy array in the order defined by scaler keys.
+    Min-max normalise the given values, in the order of `names`.
+
+    Returns (vector, out_of_range). A missing feature is an error, never a
+    silent zero: the caller is told exactly which names are absent.
     """
-    result = []
-    for feat, params in scaler.items():
-        v   = values.get(feat, 0.0)
-        mn  = params["min"]
-        mx  = params["max"]
-        rng = mx - mn if mx != mn else 1.0
-        result.append(float(np.clip((v - mn) / rng, 0.0, 1.0)))
-    return np.array(result, dtype=np.float32)
+    missing = [n for n in names if n not in values or values[n] is None]
+    if missing:
+        raise KeyError(missing)
+
+    vector = np.empty(len(names), dtype=np.float32)
+    out_of_range = []
+
+    for i, name in enumerate(names):
+        params = scaler[name]
+        low, high = params["min"], params["max"]
+        span = high - low if high != low else 1.0
+        scaled = (float(values[name]) - low) / span
+        if scaled < 0.0 or scaled > 1.0:
+            out_of_range.append({
+                "feature": name,
+                "value": float(values[name]),
+                "training_range": [low, high],
+                "scaled": round(scaled, 6),
+            })
+        # The model was trained on [0,1]; clipping keeps the on-board input valid.
+        vector[i] = np.float32(min(max(scaled, 0.0), 1.0))
+
+    return vector, out_of_range
 
 
 # ── Serialisation ─────────────────────────────────────────────────────────────
 
-def serialise_payload(features: np.ndarray,
-                      pilot_id: int,
-                      model_id: int) -> bytes:
-    """
-    Serialise normalised feature vector to binary payload.
-    Format: [float32 × N] + pilot_id (uint16) + model_id (uint16) + CRC16 (uint16) + reserved (uint16)
-    All little-endian.
-    """
-    n = len(features)
-    feature_bytes = struct.pack(f"<{n}f", *features.tolist())
+def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
+    """CRC16-CCITT, polynomial 0x1021, initial value 0xFFFF."""
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
 
-    # Simple checksum (XOR of all feature bytes)
-    crc = 0
-    for b in feature_bytes:
-        crc ^= b
-    crc = crc & 0xFFFF
 
-    header = struct.pack("<HHHH", pilot_id, model_id, crc, 0)  # 8 bytes
-    payload = feature_bytes + header
+def serialise_payload(model: str, pilot_id: int,
+                      vector: np.ndarray, timestamp: int) -> bytes:
+    body = struct.pack("<HI", pilot_id, timestamp) + struct.pack(
+        f"<{len(vector)}f", *vector.tolist())
+    payload = body + struct.pack("<H", crc16_ccitt(body))
 
+    expected = MODEL_SPEC[model]["payload_bytes"]
+    if len(payload) != expected:
+        raise ValueError(f"{model} payload is {len(payload)} bytes, expected {expected}")
+    if len(payload) > NBIOT_MAX_BYTES:
+        raise ValueError(f"Payload exceeds the NB-IoT limit: {len(payload)} bytes")
     return payload
 
 
-# ── Pydantic models (input schemas) ──────────────────────────────────────────
+def to_epoch(day: str | None) -> tuple[int, str]:
+    """YYYY-MM-DD -> epoch of midnight UTC. Defaults to the current day."""
+    if day is None:
+        moment = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+    else:
+        try:
+            moment = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(status_code=422,
+                                detail=f"Invalid date '{day}', expected YYYY-MM-DD")
+    return int(moment.timestamp()), moment.strftime("%Y-%m-%d")
 
-class SoilStatusInput(BaseModel):
+
+# ── Request schema ────────────────────────────────────────────────────────────
+
+class ProcessRequest(BaseModel):
     """
-    Pre-computed feature values for the Soil Status model.
-    All rolling windows and lags must be computed before calling this endpoint.
-    Values are in their original units — normalisation is done here.
+    Daily feature values for one pilot site.
+
+    Rolling windows and lags are computed upstream; this container normalises
+    and serialises them. Feature names must match feature_list.json exactly —
+    call GET /features/{model}/{pilot_id} to retrieve the expected names.
     """
-    pilot_id: int  # 1 = Cantanhede, 2 = Quinta do Infesto
-
-    # Climate rolling windows
-    w7_precipitacao_total_sum:    Optional[float] = 0.0
-    w14_precipitacao_total_sum:   Optional[float] = 0.0
-    w30_precipitacao_total_sum:   Optional[float] = 0.0
-    w7_et0_sum:                   Optional[float] = 0.0
-    w14_et0_sum:                  Optional[float] = 0.0
-    w30_et0_sum:                  Optional[float] = 0.0
-    w7_et0_mean:                  Optional[float] = 0.0
-    w14_et0_mean:                 Optional[float] = 0.0
-    w30_et0_mean:                 Optional[float] = 0.0
-    w7_temperatura_med_mean:      Optional[float] = 15.0
-    w14_temperatura_med_mean:     Optional[float] = 15.0
-    w30_temperatura_med_mean:     Optional[float] = 15.0
-    w7_temperatura_min_mean:      Optional[float] = 10.0
-    w7_temperatura_max_mean:      Optional[float] = 20.0
-    w7_humidade_med_mean:         Optional[float] = 60.0
-    w14_humidade_med_mean:        Optional[float] = 60.0
-    w7_radiacao_ativa_mean:       Optional[float] = 0.0
-    w14_radiacao_ativa_mean:      Optional[float] = 0.0
-    # Autoregressive soil lags
-    t_soil_lag1d:                 Optional[float] = 15.0
-    t_soil_lag2d:                 Optional[float] = 15.0
-    t_soil_lag7d:                 Optional[float] = 15.0
-    hum_soil_lag1d:               Optional[float] = 30.0
-    hum_soil_lag2d:               Optional[float] = 30.0
-    hum_soil_lag7d:               Optional[float] = 30.0
-    ec_soil_lag1d:                Optional[float] = 0.0
-    ec_soil_lag2d:                Optional[float] = 0.0
-    ec_soil_lag7d:                Optional[float] = 0.0
-    # EO
-    eo_w30_mean_ndvi_mean:        Optional[float] = 0.4
-    eo_w90_mean_ndvi_mean:        Optional[float] = 0.4
-    eo_w30_mean_ndmi_mean:        Optional[float] = 0.1
-    eo_w90_mean_ndmi_mean:        Optional[float] = 0.1
-    # Calendar
-    doy_sin:                      Optional[float] = 0.0
-    doy_cos:                      Optional[float] = 1.0
+    pilot_id: int = Field(..., ge=1, le=2,
+                          description="1 = Cantanhede, 2 = Quinta do Infesto")
+    date: str | None = Field(None,
+                             description="Feature day, YYYY-MM-DD. Defaults to today (UTC)")
+    features: dict[str, float] = Field(...,
+                                       description="Feature name -> value, in original units")
 
 
-class CropHealthInput(BaseModel):
-    """
-    Pre-computed feature values for the Crop Health model (24 features).
-    All rolling windows and lags must be computed before calling this endpoint.
-    """
-    pilot_id: int
+# ── Shared endpoint logic ─────────────────────────────────────────────────────
 
-    # Temperature mean
-    t_med_lag1d:       Optional[float] = 15.0
-    t_med_lag7d:       Optional[float] = 15.0
-    t_med_w14_mean:    Optional[float] = 15.0
-    t_med_w30_mean:    Optional[float] = 15.0
-    t_med_w60_mean:    Optional[float] = 15.0
-    t_med_w90_mean:    Optional[float] = 15.0
-    # Temperature min/max
-    t_min_w7_mean:     Optional[float] = 10.0
-    t_min_w14_mean:    Optional[float] = 10.0
-    t_min_w30_mean:    Optional[float] = 10.0
-    t_max_w7_mean:     Optional[float] = 20.0
-    t_max_w14_mean:    Optional[float] = 20.0
-    t_max_w30_mean:    Optional[float] = 20.0
-    # GDD incremental
-    gdd_inc_w14_sum:   Optional[float] = 0.0
-    gdd_inc_w30_sum:   Optional[float] = 0.0
-    gdd_inc_w60_sum:   Optional[float] = 0.0
-    gdd_inc_w90_sum:   Optional[float] = 0.0
-    # ET0
-    et0_lag1d:         Optional[float] = 0.0
-    et0_w7_sum:        Optional[float] = 0.0
-    et0_w14_sum:       Optional[float] = 0.0
-    # Precipitation
-    prec_w7_sum:       Optional[float] = 0.0
-    prec_w14_sum:      Optional[float] = 0.0
-    # Calendar
-    doy_sin:           Optional[float] = 0.0
-    doy_cos:           Optional[float] = 1.0
-    month:             Optional[float] = 1.0
+def process(model: str, data: ProcessRequest) -> dict:
+    try:
+        names = load_feature_list(model, data.pilot_id)
+        scaler = load_scaler(model, data.pilot_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    try:
+        vector, out_of_range = normalise(data.features, names, scaler)
+    except KeyError as exc:
+        missing = exc.args[0]
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": f"{len(missing)} of {len(names)} features are missing",
+                "missing": missing,
+                "hint": f"GET /features/{model}/{data.pilot_id} lists the expected names",
+            })
+
+    timestamp, day = to_epoch(data.date)
+    try:
+        payload = serialise_payload(model, data.pilot_id, vector, timestamp)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    logger.info("%s P%d %s: %d features -> %d bytes%s",
+                model, data.pilot_id, day, len(vector), len(payload),
+                f" ({len(out_of_range)} out of training range)" if out_of_range else "")
+
+    return {
+        "pilot_id": data.pilot_id,
+        "site": SITES[data.pilot_id],
+        "model": MODEL_SPEC[model]["dir"],
+        "date": day,
+        "timestamp": timestamp,
+        "n_features": len(vector),
+        "payload_bytes": len(payload),
+        "nb_iot_ok": len(payload) <= NBIOT_MAX_BYTES,
+        "payload_hex": payload.hex(),
+        "crc16": f"0x{crc16_ccitt(payload[:-CRC_BYTES]):04x}",
+        "features_normalised": [round(float(v), 6) for v in vector],
+        "out_of_training_range": out_of_range,
+    }
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -211,19 +244,19 @@ class CropHealthInput(BaseModel):
 @app.get("/")
 async def home():
     return {
-        "name":        "vitisense",
-        "version":     "1.0.0",
-        "status":      "running",
+        "name": "vitisense",
+        "version": "1.1.0",
+        "status": "running",
         "description": (
             "VITISENSE preprocessing container. "
-            "Computes and serialises feature vectors for NB-IoT uplink "
+            "Normalises and serialises feature vectors for NB-IoT uplink "
             "to satellite AI inference on Myriad X."
         ),
-        "testbed":     3,
+        "testbed": 3,
         "organization": "DATINNOVA S.r.l.",
         "models": {
-            "soil_status":  f"{N_FEATURES_SOIL} features → {N_FEATURES_SOIL*4+HEADER_BYTES}B payload",
-            "crop_health":  f"{N_FEATURES_CROP} features → {N_FEATURES_CROP*4+HEADER_BYTES}B payload",
+            spec["dir"]: f"{spec['n_features']} features -> {spec['payload_bytes']}B payload"
+            for spec in MODEL_SPEC.values()
         },
         "nb_iot_limit_bytes": NBIOT_MAX_BYTES,
     }
@@ -231,114 +264,70 @@ async def home():
 
 @app.get("/health")
 async def health():
-    """Health check — required by AGRARIAN CI/CD pipeline."""
+    """Health check — required by the AGRARIAN CI/CD pipeline."""
     return {"status": "healthy"}
 
 
-@app.post("/process/soil")
-async def process_soil(data: SoilStatusInput):
-    """
-    Normalise soil status features and return serialised NB-IoT payload.
-
-    Input: pre-computed feature values (rolling windows already calculated)
-    Output: hex-encoded binary payload + metadata
-    """
+@app.get("/features/{model}/{pilot_id}")
+async def features(model: str, pilot_id: int):
+    """The exact feature names expected by /process/{model}, in payload order."""
+    if model not in MODEL_SPEC:
+        raise HTTPException(status_code=404,
+                            detail=f"Unknown model '{model}', expected soil or crop")
     try:
-        scaler = load_scaler(data.pilot_id, "soil_status")
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
-    values = data.model_dump(exclude={"pilot_id"})
-    features = normalise(values, scaler)
-
-    if len(features) != N_FEATURES_SOIL:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Expected {N_FEATURES_SOIL} features, got {len(features)}"
-        )
-
-    payload     = serialise_payload(features, data.pilot_id, model_id=1)
-    payload_hex = payload.hex()
-
-    logger.info(
-        f"Soil Status P{data.pilot_id}: "
-        f"{len(features)} features → {len(payload)} bytes"
-    )
+        names = load_feature_list(model, pilot_id)
+        scaler = load_scaler(model, pilot_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
     return {
-        "pilot_id":      data.pilot_id,
-        "model":         "soil_status",
-        "n_features":    len(features),
-        "payload_bytes": len(payload),
-        "nb_iot_ok":     len(payload) <= NBIOT_MAX_BYTES,
-        "payload_hex":   payload_hex,
-        "features_normalised": features.tolist(),
+        "model": MODEL_SPEC[model]["dir"],
+        "pilot_id": pilot_id,
+        "site": SITES.get(pilot_id),
+        "n_features": len(names),
+        "features": [
+            {"index": i, "name": n,
+             "training_min": scaler[n]["min"], "training_max": scaler[n]["max"]}
+            for i, n in enumerate(names)
+        ],
     }
+
+
+@app.post("/process/soil")
+async def process_soil(data: ProcessRequest):
+    """Normalise Soil Status features and return the 144-byte NB-IoT payload."""
+    return process("soil", data)
 
 
 @app.post("/process/crop")
-async def process_crop(data: CropHealthInput):
-    """
-    Normalise crop health features and return serialised NB-IoT payload.
-
-    Input: pre-computed feature values
-    Output: hex-encoded binary payload + metadata
-    """
-    try:
-        scaler = load_scaler(data.pilot_id, "crop_health")
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
-    values = data.model_dump(exclude={"pilot_id"})
-    features = normalise(values, scaler)
-
-    if len(features) != N_FEATURES_CROP:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Expected {N_FEATURES_CROP} features, got {len(features)}"
-        )
-
-    payload     = serialise_payload(features, data.pilot_id, model_id=2)
-    payload_hex = payload.hex()
-
-    logger.info(
-        f"Crop Health P{data.pilot_id}: "
-        f"{len(features)} features → {len(payload)} bytes"
-    )
-
-    return {
-        "pilot_id":      data.pilot_id,
-        "model":         "crop_health",
-        "n_features":    len(features),
-        "payload_bytes": len(payload),
-        "nb_iot_ok":     len(payload) <= NBIOT_MAX_BYTES,
-        "payload_hex":   payload_hex,
-        "features_normalised": features.tolist(),
-    }
+async def process_crop(data: ProcessRequest):
+    """Normalise Crop Health features and return the 104-byte NB-IoT payload."""
+    return process("crop", data)
 
 
 @app.get("/info/payload")
 async def payload_info():
-    """Payload size summary for both models."""
-    soil_bytes = N_FEATURES_SOIL * 4 + HEADER_BYTES
-    crop_bytes = N_FEATURES_CROP * 4 + HEADER_BYTES
+    """Payload layout and size summary for both models."""
     return {
         "nb_iot_limit_bytes": NBIOT_MAX_BYTES,
-        "soil_status": {
-            "n_features":    N_FEATURES_SOIL,
-            "feature_bytes": N_FEATURES_SOIL * 4,
-            "header_bytes":  HEADER_BYTES,
-            "total_bytes":   soil_bytes,
-            "margin_bytes":  NBIOT_MAX_BYTES - soil_bytes,
-            "ok":            soil_bytes <= NBIOT_MAX_BYTES,
-        },
-        "crop_health": {
-            "n_features":    N_FEATURES_CROP,
-            "feature_bytes": N_FEATURES_CROP * 4,
-            "header_bytes":  HEADER_BYTES,
-            "total_bytes":   crop_bytes,
-            "margin_bytes":  NBIOT_MAX_BYTES - crop_bytes,
-            "ok":            crop_bytes <= NBIOT_MAX_BYTES,
+        "byte_order": "little-endian",
+        "layout": [
+            "byte 0-1   pilot_id   uint16",
+            "byte 2-5   timestamp  uint32 (epoch UTC, midnight of the feature day)",
+            "byte 6..   features   float32 x N, normalised to [0,1]",
+            "last 2     crc16      uint16 (CRC16-CCITT, poly 0x1021, init 0xFFFF)",
+        ],
+        "models": {
+            spec["dir"]: {
+                "n_features": spec["n_features"],
+                "feature_bytes": spec["n_features"] * 4,
+                "header_bytes": HEADER_BYTES,
+                "crc_bytes": CRC_BYTES,
+                "total_bytes": spec["payload_bytes"],
+                "margin_bytes": NBIOT_MAX_BYTES - spec["payload_bytes"],
+                "ok": spec["payload_bytes"] <= NBIOT_MAX_BYTES,
+            }
+            for spec in MODEL_SPEC.values()
         },
     }
 
