@@ -8,6 +8,10 @@ in partnership with CONFAGRI.
 ### Node Type
 Edge — Raspberry Pi (ground preprocessing container)
 
+This repository holds the **ground** half of VITISENSE. The other half is the on-board
+application that runs the compiled models on the satellite's Myriad X, which is delivered to
+UBOTICA through the Open Call 2 SharePoint as a container image rather than from here.
+
 ### Application Objective
 Preprocessing container for the VITISENSE system. Receives daily
 agroclimatic sensor readings, computes rolling-window features,
@@ -17,8 +21,8 @@ NB-IoT payload for satellite AI inference on the Myriad X VPU.
 ### Use instructions
 
 ```
-POST /process/soil            → 144-byte NB-IoT payload (Soil Status, 34 features)
-POST /process/crop            → 104-byte NB-IoT payload (Crop Health, 24 features)
+POST /process/soil            → Soil Status payload, 34 features  (144 B → 192 B on the wire)
+POST /process/crop            → Crop Health payload, 24 features  (104 B → 140 B on the wire)
 GET  /features/{model}/{pilot} → expected feature names, in payload order
 GET  /info/payload            → payload layout and size summary
 GET  /health                  → health check
@@ -57,8 +61,27 @@ byte 6...    features    float32   N values in [0,1], feature_list.json order
 last 2       crc16       uint16    CRC16-CCITT, poly 0x1021, init 0xFFFF
 
 Soil Status:  6 + 34×4 + 2 = 144 bytes
-Crop Health:  6 + 24×4 + 2 = 104 bytes        NB-IoT limit: 200 bytes
+Crop Health:  6 + 24×4 + 2 = 104 bytes
 ```
+
+### Transport envelope
+
+Since **1 October 2026** the payload does not travel as raw binary. Sateliot asked all Open
+Call projects to use UTF-8 / ASCII payloads, because the NB-IoT path handles data as text and
+replaces every byte that is not valid UTF-8 — raw payloads were measured returning at 233 and
+162 bytes instead of 144 and 104, with the damage irreversible.
+
+The binary format above is therefore **wrapped in base64**, not replaced. The on-board
+container decodes it before inference, so the structure the model sees is unchanged.
+
+```
+Soil Status:  144 bytes → 192 bytes base64
+Crop Health:  104 bytes → 140 bytes base64     NB-IoT limit: 200 bytes per message
+```
+
+The response carries both: `payload_base64` is what goes on the wire, `payload_hex` is the
+binary underneath, kept for inspection. `wire_bytes` is the figure to check against the
+200-byte limit.
 
 The two models are distinguished by payload length. Each payload is self-contained: the
 satellite is stateless across passes, so `pilot_id` and `timestamp` identify the reading.

@@ -17,6 +17,7 @@ file used to compile the .unn models, so the vector cannot drift out of alignmen
 with the model on board.
 """
 
+import base64
 import json
 import logging
 import os
@@ -52,6 +53,14 @@ if not MODELS_DIR.exists():                      # local run from the repo root
     MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 
 NBIOT_MAX_BYTES = 200
+
+# Since 1 October 2026 the payload travels inside a base64 envelope: Sateliot
+# asked all Open Call projects for UTF-8 / ASCII payloads, because the NB-IoT
+# path handles data as text and replaces every byte that is not valid UTF-8.
+# The binary format below is unchanged -- it is wrapped, not replaced -- and the
+# on-board container decodes it before inference. Raw payloads were measured
+# returning at 233 and 162 bytes instead of 144 and 104.
+WIRE_ENCODING = "base64"
 
 # Payload layout (little-endian), as declared to Sateliot:
 #   byte 0-1     pilot_id    uint16    1 = Cantanhede, 2 = Quinta do Infesto
@@ -219,8 +228,10 @@ def process(model: str, data: ProcessRequest) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
-    logger.info("%s P%d %s: %d features -> %d bytes%s",
-                model, data.pilot_id, day, len(vector), len(payload),
+    wire = base64.b64encode(payload)
+
+    logger.info("%s P%d %s: %d features -> %d bytes, %d on the wire%s",
+                model, data.pilot_id, day, len(vector), len(payload), len(wire),
                 f" ({len(out_of_range)} out of training range)" if out_of_range else "")
 
     return {
@@ -231,7 +242,10 @@ def process(model: str, data: ProcessRequest) -> dict:
         "timestamp": timestamp,
         "n_features": len(vector),
         "payload_bytes": len(payload),
-        "nb_iot_ok": len(payload) <= NBIOT_MAX_BYTES,
+        "wire_encoding": WIRE_ENCODING,
+        "wire_bytes": len(wire),
+        "nb_iot_ok": len(wire) <= NBIOT_MAX_BYTES,
+        "payload_base64": wire.decode("ascii"),
         "payload_hex": payload.hex(),
         "crc16": f"0x{crc16_ccitt(payload[:-CRC_BYTES]):04x}",
         "features_normalised": [round(float(v), 6) for v in vector],
