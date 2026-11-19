@@ -46,6 +46,13 @@ app = FastAPI(
     version="1.1.0",
 )
 
+# The decision interface lives beside the preprocessing endpoints: same node,
+# same data, one image for the portal to deploy. Its routes are in
+# src/dashboard.py so this file stays about payloads.
+from dashboard import router as dashboard_router      # noqa: E402
+
+app.include_router(dashboard_router)
+
 # ── Config ────────────────────────────────────────────────────────────────────
 
 MODELS_DIR = Path(os.environ.get("VITISENSE_MODELS_DIR", "/app/models"))
@@ -273,6 +280,7 @@ async def home():
             for spec in MODEL_SPEC.values()
         },
         "nb_iot_limit_bytes": NBIOT_MAX_BYTES,
+        "interface": "/dashboard",
     }
 
 

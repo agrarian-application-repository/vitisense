@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VITISENSE</title>
+<!-- Nothing on this page is fetched from outside: the testbed node is not
+     assumed to reach anything but the satellite link. The map is an inline
+     SVG, and the markers are projected from the coordinates in the database
+     rather than drawn at fixed spots. -->
+<style>
+  /* The VITISENSE palette, taken from the logo. */
+  :root {
+    --green: #134e31;  --wine: #492c32;  --paper: #faf6ee;
+    --band: #dce5d6;   --up: #2f7d4f;    --down: #8a4453;
+    --grey: #6f6a5e;   --muted: #9b9486; --line: #e3dccc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px 56px; background: var(--paper);
+    color: var(--grey); font: 15px/1.5 Arial, Helvetica, sans-serif;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; }
+  header {
+    display: flex; align-items: center; gap: 18px;
+    border-bottom: 1px solid var(--line); padding-bottom: 16px; margin-bottom: 8px;
+  }
+  header img { width: 72px; height: 72px; border-radius: 8px; flex: none; }
+  h1 { margin: 0; font-size: 25px; letter-spacing: 3px; color: var(--green); }
+  header p { margin: 6px 0 0; color: var(--muted); }
+  .series {
+    background: var(--band); border: 1px solid #cbd8c6; border-radius: 10px;
+    padding: 12px 16px; margin: 18px 0 4px; font-size: 14px; color: var(--green);
+  }
+  h2 {
+    font-size: 11px; letter-spacing: 2.4px; text-transform: uppercase;
+    color: var(--up); margin: 34px 0 12px; font-weight: bold;
+  }
+  .cards { display: flex; flex-wrap: wrap; gap: 16px; }
+  .card {
+    flex: 1 1 320px; background: #f6ece9; border: 1px solid #d9bfc1;
+    border-radius: 12px; padding: 18px 20px;
+  }
+  .card .site { font-size: 13px; color: var(--wine); letter-spacing: 1.6px;
+                text-transform: uppercase; font-weight: bold; }
+  .card .reco { font-size: 25px; font-weight: bold; color: var(--wine);
+                margin: 10px 0 8px; }
+  .card .detail { color: var(--grey); }
+  .card .day { color: var(--muted); font-size: 13px; margin-top: 8px; }
+  .mapwrap { display: flex; gap: 20px; flex-wrap: wrap; align-items: flex-start; }
+  .mapbox {
+    flex: 0 0 auto; background: #f0f5ec; border: 1px solid #c7d5c1;
+    border-radius: 12px; padding: 14px 18px;
+  }
+  .mapbox svg { height: 330px; width: auto; display: block; }
+  .outline { fill: #dce5d6; stroke: #9db89c; stroke-width: 1.6;
+             stroke-linejoin: round; }
+  .pin { fill: #492c32; }
+  .pinhalo { fill: #492c32; opacity: 0.18; }
+  .pinlabel { font: 13px Arial, Helvetica, sans-serif; fill: #492c32;
+              font-weight: bold; }
+  .sitelist { display: flex; flex-direction: column; gap: 16px; flex: 1 1 320px; }
+  .sitebox {
+    flex: 1 1 320px; background: #f0f5ec; border: 1px solid #c7d5c1;
+    border-radius: 12px; padding: 16px 18px; font-size: 14px;
+  }
+  .sitebox b { color: var(--green); }
+  .coord { font-variant-numeric: tabular-nums; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th {
+    text-align: left; font-size: 11px; letter-spacing: 1.2px; font-weight: bold;
+    text-transform: uppercase; color: var(--muted); padding: 0 10px 7px 0;
+    border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  td { padding: 7px 10px 7px 0; border-bottom: 1px solid #efe9db; }
+  tbody tr:hover { background: #f3efe3; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .reco-cell { color: var(--wine); }
+  .ok { color: var(--up); font-weight: bold; }
+  .bad { color: var(--down); font-weight: bold; }
+  .controls { margin-bottom: 12px; display: flex; gap: 10px; flex-wrap: wrap;
+              align-items: center; }
+  label { font-size: 13px; color: var(--muted); }
+  select, input[type=date] {
+    font: inherit; padding: 5px 8px; border: 1px solid var(--line);
+    border-radius: 6px; background: #fff; color: var(--grey);
+  }
+  .note { color: var(--muted); font-size: 13px; margin-top: 8px; }
+  .alert {
+    background: #f6ece9; border: 1px solid var(--down); color: var(--down);
+    border-radius: 10px; padding: 14px 16px; margin-bottom: 20px;
+  }
+  footer {
+    margin-top: 44px; padding-top: 14px; border-top: 1px solid var(--line);
+    color: var(--muted); font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <img src="vitisense.png" alt="VITISENSE">
+    <div>
+      <h1>V I T I S E N S E</h1>
+      <p>When to fertilise the vineyard &mdash; decided by AI on board a satellite</p>
+    </div>
+  </header>
+
+  <div class="series" id="series"></div>
+
+  <div id="alert"></div>
+
+  <h2>The decision for a chosen day</h2>
+  <div class="controls">
+    <label for="day">day</label>
+    <input type="date" id="day">
+    <span class="note" id="daynote"></span>
+  </div>
+  <div class="cards" id="cards"></div>
+
+  <h2>Where the two vineyards are</h2>
+  <div class="mapwrap">
+    <div class="mapbox">
+      <svg id="map" viewBox="0 0 253.89 556.22" role="img"
+           aria-label="The two pilot vineyards on the map of Portugal">
+        <path class="outline" d="M43.91,45.99 L71.89,20.58 L103.35,6.0 L122.68,54.96 L168.22,54.84 L181.41,42.21 L226.34,45.71 L247.89,95.87 L212.27,122.94 L211.27,200.96 L198.75,215.59 L195.66,262.86 L162.35,271.09 L193.23,331.04 L171.95,396.74 L198.53,426.47 L187.95,453.66 L159.38,491.16 L165.81,524.27 L134.83,550.22 L94.18,536.16 L54.39,547.17 L66.17,468.91 L58.93,407.42 L24.43,398.2 L6.0,360.3 L12.14,294.84 L42.87,258.54 L48.34,218.12 L64.43,157.98 L62.72,115.61 L47.31,79.7 L43.91,45.99 Z"/>
+        <g id="pins"></g>
+      </svg>
+    </div>
+    <div class="sitelist" id="sites"></div>
+  </div>
+
+  <h2>Agreement with the field</h2>
+  <table id="kpi"></table>
+  <p class="note">Mean absolute humidity error, and the share of days on which the
+     prediction matched the observation recorded in the vineyard.</p>
+
+  <h2>Recent days</h2>
+  <div class="controls">
+    <label for="pilot">vineyard</label>
+    <select id="pilot"><option value="">both</option></select>
+  </div>
+  <table id="predictions"></table>
+
+  <h2>Satellite passes</h2>
+  <table id="transmissions"></table>
+  <p class="note">Every real pass over the Sateliot 5G NB-IoT link, newest first.</p>
+
+  <footer>
+    DATINNOVA &amp; CONFAGRI &nbsp;&middot;&nbsp; AGRARIAN Open Call 2, Testbed 3
+    &nbsp;&middot;&nbsp; Sateliot 5G NB-IoT &nbsp;&middot;&nbsp;
+    reading the AGRARIAN data storage
+  </footer>
+
+</div>
+
+<script>
+// Every fetch goes through here, so one unreachable database produces one
+// message at the top of the page instead of five empty sections.
+async function get(path) {
+  const res = await fetch(path);
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json()).detail || detail; } catch (e) {}
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+function fail(message) {
+  document.getElementById('alert').innerHTML =
+    '<div class="alert"><b>No data.</b> ' + message + '</div>';
+}
+
+const nbsp = '&mdash;';
+function show(v, digits) {
+  if (v === null || v === undefined) return nbsp;
+  return digits === undefined ? v : Number(v).toFixed(digits);
+}
+
+function table(el, columns, records) {
+  const head = '<thead><tr>' +
+    columns.map(c => '<th' + (c.num ? ' class="num"' : '') + '>' + c.label + '</th>').join('') +
+    '</tr></thead>';
+  const body = '<tbody>' + records.map(r => '<tr>' +
+    columns.map(c => '<td class="' + (c.num ? 'num ' : '') + (c.cls || '') + '">' +
+      c.value(r) + '</td>').join('') + '</tr>').join('') + '</tbody>';
+  document.getElementById(el).innerHTML = head + body;
+}
+
+// ── the chosen day ────────────────────────────────────────────────────────
+async function loadDay() {
+  const day = document.getElementById('day').value;
+  const data = await get('api/day?day=' + day);
+  const note = document.getElementById('daynote');
+  if (!data.length) {
+    document.getElementById('cards').innerHTML = '';
+    note.textContent = 'no reading for this day';
+    return;
+  }
+  note.textContent = data.some(d => d.in_test_set)
+    ? 'this day belongs to the test set, so the field observation exists for it'
+    : '';
+  document.getElementById('cards').innerHTML = data.map(d => `
+    <div class="card">
+      <div class="site">${d.name}</div>
+      <div class="reco">${d.recommendation || 'no decision for this day'}</div>
+      <div class="detail">soil water <b>${d.water_status || nbsp}</b>
+        &nbsp;&middot;&nbsp; vine in <b>${d.growth_stage || nbsp}</b></div>
+      <div class="detail">humidity ${show(d.soil_humidity_pct, 2)}%${
+        d.humidity_observed === null || d.humidity_observed === undefined ? ''
+        : ' &nbsp;&middot;&nbsp; measured ' + show(d.humidity_observed, 2) + '%'}</div>
+      <div class="day">for ${d.day}</div>
+    </div>`).join('');
+}
+
+// ── the two sites ─────────────────────────────────────────────────────────
+function drawSites(sites) {
+  document.getElementById('sites').innerHTML = sites.map(s => `
+    <div class="sitebox">
+      <b>${s.name}</b><br>
+      ${s.region || nbsp} &nbsp;&middot;&nbsp; ${s.soil_type || nbsp} soil
+      &nbsp;&middot;&nbsp; ${s.variety || nbsp}<br>
+      ${s.irrigated ? 'irrigated' : 'not irrigated'}<br>
+      <span class="coord">${s.lat === null || s.lat === undefined ? 'coordinates not recorded'
+        : s.lat.toFixed(5) + '° N, ' + Math.abs(s.lon).toFixed(5) + '° W'}</span>
+    </div>`).join('');
+
+  // The same projection the outline was generated with: equirectangular,
+  // longitude scaled by the cosine of the mid latitude, so the two markers
+  // sit where the database says they are.
+  const LON_MIN = -9.526571, LAT_MAX = 42.280469, KX = 77.0965074859727,
+        SCALE = 100, PAD = 6;
+  const placed = sites.filter(s => s.lat !== null && s.lat !== undefined);
+  document.getElementById('pins').innerHTML = placed.map(s => {
+    const x = (s.lon - LON_MIN) * KX + PAD;
+    const y = (LAT_MAX - s.lat) * SCALE + PAD;
+    return `<circle class="pinhalo" cx="${x}" cy="${y}" r="11"><title>${s.name}</title></circle>
+            <circle class="pin" cx="${x}" cy="${y}" r="5"><title>${s.name}</title></circle>
+            <text class="pinlabel" x="${x + 13}" y="${y + 4}">pilot ${s.pilot_id}</text>`;
+  }).join('');
+  if (!placed.length) document.getElementById('map').style.display = 'none';
+}
+
+// ── the rest ──────────────────────────────────────────────────────────────
+async function loadKpi() {
+  table('kpi', [
+    {label: 'vineyard', value: r => 'pilot ' + r.pilot_id},
+    {label: 'days', num: true, value: r => r.days},
+    {label: 'humidity error', num: true, value: r => show(r.humidity_error_pct, 2) + '%'},
+    {label: 'soil water', num: true, value: r => show(r.water_status_agreement_pct, 1) + '%'},
+    {label: 'vine stage', num: true, value: r => show(r.growth_stage_agreement_pct, 1) + '%'},
+  ], await get('api/kpi'));
+}
+
+async function loadPredictions() {
+  const pilot = document.getElementById('pilot').value;
+  const data = await get('api/predictions?days=40' + (pilot ? '&pilot=' + pilot : ''));
+  table('predictions', [
+    {label: 'day', value: r => r.day},
+    {label: 'vineyard', value: r => 'pilot ' + r.pilot_id},
+    {label: 'humidity', num: true, value: r => show(r.soil_humidity_pct, 2)},
+    {label: 'soil water', value: r => show(r.water_status)},
+    {label: 'vine stage', value: r => show(r.growth_stage)},
+    {label: 'recommendation', cls: 'reco-cell', value: r => show(r.recommendation)},
+  ], data);
+}
+
+async function loadTransmissions() {
+  const data = await get('api/transmissions');
+  table('transmissions', [
+    {label: 'sent', value: r => (r.sent_at || '').replace('T', ' ').slice(0, 16)},
+    {label: 'vineyard', value: r => r.pilot_id ? 'pilot ' + r.pilot_id : nbsp},
+    {label: 'for day', value: r => show(r.day)},
+    {label: 'model', value: r => show(r.model)},
+    {label: 'bytes', num: true, value: r => show(r.wire_bytes)},
+    {label: 'encoding', value: r => show(r.encoding)},
+    {label: 'intact', value: r => r.returned_intact === null ? nbsp :
+      (r.returned_intact ? '<span class="ok">yes</span>'
+                         : '<span class="bad">no</span>')},
+  ], data);
+}
+
+async function start() {
+  try {
+    const [range, latest, sites] = await Promise.all([
+      get('api/range'), get('api/latest'), get('api/sites')]);
+
+    // Said plainly, because the dates on this page are not today's: the pilot
+    // replays the vineyards' own recorded series, one day at a time.
+    document.getElementById('series').innerHTML =
+      '<b>Historical series.</b> The two vineyards are replayed day by day from their ' +
+      'own recorded data, <b>' + range.first_day + '</b> to <b>' + range.last_day +
+      '</b>, ' + range.days + ' daily decisions. Each day is processed exactly as a live ' +
+      'day would be — the same features, the same payload on the same satellite link, ' +
+      'the same two models on board — so any day in the range can be decided on demand.';
+
+    const input = document.getElementById('day');
+    input.min = range.first_day;
+    input.max = range.last_day;
+    // Not the last row but the last actual decision: at the end of the series
+    // some days carry a vine stage and no soil reading.
+    input.value = latest.map(d => d.day).sort().pop();
+    input.onchange = () => loadDay().catch(e => fail(e.message));
+
+    const select = document.getElementById('pilot');
+    sites.forEach(s => select.add(new Option(s.name, s.pilot_id)));
+    select.onchange = () => loadPredictions().catch(e => fail(e.message));
+
+    drawSites(sites);
+    await Promise.all([loadDay(), loadKpi(), loadPredictions(), loadTransmissions()]);
+  } catch (e) {
+    fail(e.message);
+  }
+}
+
+start();
+</script>
+</body>
+</html>
