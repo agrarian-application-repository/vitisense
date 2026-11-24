@@ -61,7 +61,7 @@
               font-weight: bold; }
   .sitelist { display: flex; flex-direction: column; gap: 16px; flex: 1 1 320px; }
   .sitebox {
-    flex: 1 1 320px; background: #f0f5ec; border: 1px solid #c7d5c1;
+    flex: 0 0 auto; background: #f0f5ec; border: 1px solid #c7d5c1;
     border-radius: 12px; padding: 16px 18px; font-size: 14px;
   }
   .sitebox b { color: var(--green); }
@@ -142,6 +142,17 @@
     <select id="pilot"><option value="">both</option></select>
   </div>
   <table id="predictions"></table>
+  <p class="note">The most recent decisions for each vineyard. The two series do not
+     end on the same day, and the last few days of each carry a vine stage with no
+     soil reading, which is not a decision and is not listed.</p>
+
+  <h2>What the satellite sent down</h2>
+  <table id="orbit"></table>
+  <p class="note">Each message received from the spacecraft, beside the same day
+     computed on the ground in full precision. &ldquo;Identical&rdquo; means the soil
+     water class, the vine stage and the recommendation all match; it is left blank
+     where the message carries no recommendation, or where the day flown is outside
+     the stored series and there is nothing to compare it with.</p>
 
   <h2>Satellite passes</h2>
   <table id="transmissions"></table>
@@ -256,7 +267,7 @@ async function loadKpi() {
 
 async function loadPredictions() {
   const pilot = document.getElementById('pilot').value;
-  const data = await get('api/predictions?days=40' + (pilot ? '&pilot=' + pilot : ''));
+  const data = await get('api/predictions?days=20' + (pilot ? '&pilot=' + pilot : ''));
   table('predictions', [
     {label: 'day', value: r => r.day},
     {label: 'vineyard', value: r => 'pilot ' + r.pilot_id},
@@ -264,6 +275,24 @@ async function loadPredictions() {
     {label: 'soil water', value: r => show(r.water_status)},
     {label: 'vine stage', value: r => show(r.growth_stage)},
     {label: 'recommendation', cls: 'reco-cell', value: r => show(r.recommendation)},
+  ], data);
+}
+
+async function loadOrbit() {
+  const data = await get('api/orbit');
+  table('orbit', [
+    {label: 'received', value: r => (r.received_at || '').replace('T', ' ').slice(0, 16)},
+    {label: 'vineyard', value: r => r.pilot_id ? 'pilot ' + r.pilot_id : nbsp},
+    {label: 'for day', value: r => show(r.day)},
+    {label: 'humidity', num: true, value: r =>
+      show(r.onboard.soil_humidity_pct, 2) +
+      (r.ground ? ' / ' + show(r.ground.soil_humidity_pct, 2) : '')},
+    {label: 'soil water', value: r => show(r.onboard.water_status)},
+    {label: 'vine stage', value: r => show(r.onboard.growth_stage)},
+    {label: 'recommendation', cls: 'reco-cell', value: r => show(r.onboard.recommendation)},
+    // blank, not "no": nothing to compare is not a disagreement
+    {label: 'identical', value: r => r.agrees === null ? nbsp :
+      (r.agrees ? '<span class="ok">yes</span>' : '<span class="bad">no</span>')},
   ], data);
 }
 
@@ -309,7 +338,8 @@ async function start() {
     select.onchange = () => loadPredictions().catch(e => fail(e.message));
 
     drawSites(sites);
-    await Promise.all([loadDay(), loadKpi(), loadPredictions(), loadTransmissions()]);
+    await Promise.all([loadDay(), loadKpi(), loadPredictions(),
+                       loadOrbit(), loadTransmissions()]);
   } catch (e) {
     fail(e.message);
   }

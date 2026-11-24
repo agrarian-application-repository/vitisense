@@ -20,9 +20,10 @@ the one is copied into the other below, so a deployment does not come up with a
 page that reports the storage unreachable when the credential was in fact
 supplied under the other name.
 """
+import json
 import os
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -57,6 +58,16 @@ router = APIRouter()
 WATER = "case when water_status = 'excess_water' then 'excess' else water_status end"
 OBSERVED = ("case when water_status_observed = 'excess_water' then 'excess' "
             "else water_status_observed end")
+
+
+def fold(value):
+    """The wet class under its two spellings, compared as one.
+
+    The SQL above folds the stored side; a message from the satellite carries
+    whichever spelling the on-board image was built with, so the Python side is
+    folded too and the two can be compared literally.
+    """
+    return "excess" if value == "excess_water" else value
 
 
 def rows(sql: str, args: tuple = ()) -> list[dict]:
@@ -191,16 +202,86 @@ async def api_latest() -> list[dict]:
 @router.get("/api/predictions")
 async def api_predictions(pilot: int | None = None,
                           days: int = Query(30, ge=1, le=400)) -> list[dict]:
-    """The most recent days, newest first, optionally for one vineyard."""
-    where = "where pilot_id = %s" if pilot else ""
+    """The most recent decisions, newest first, optionally for one vineyard.
+
+    Counted per vineyard, not over the two together. The two series do not end
+    on the same day, so a plain limit on the joined rows fills the whole table
+    with whichever vineyard runs latest, and the selector reads "both" above a
+    page showing one.
+
+    Days with no recommendation are left out. At the end of the series the vine
+    stage runs a few days past the soil reading, and a row of dashes is not a
+    decision; the note under the table says so rather than the table implying
+    the model fell silent.
+    """
+    where = "where recommendation is not null"
+    if pilot:
+        where += " and pilot_id = %s"
     args = (pilot, days) if pilot else (days,)
-    return clean(rows(f"""select pilot_id, day, soil_humidity_pct,
-                                 {WATER} as water_status,
+    return clean(rows(f"""select pilot_id, day, soil_humidity_pct, water_status,
                                  growth_stage, recommendation, humidity_observed,
-                                 {OBSERVED} as water_status_observed,
-                                 growth_stage_observed, in_test_set
-                          from predictions {where}
-                          order by day desc, pilot_id limit %s""", args))
+                                 water_status_observed, growth_stage_observed,
+                                 in_test_set
+                          from (select pilot_id, day, soil_humidity_pct,
+                                       {WATER} as water_status,
+                                       growth_stage, recommendation,
+                                       humidity_observed,
+                                       {OBSERVED} as water_status_observed,
+                                       growth_stage_observed, in_test_set,
+                                       row_number() over (partition by pilot_id
+                                                          order by day desc) as seq
+                                  from predictions {where}) ranked
+                          where seq <= %s
+                          order by day desc, pilot_id""", args))
+
+
+@router.get("/api/orbit")
+async def api_orbit() -> list[dict]:
+    """What came down from the satellite, beside what the ground computed.
+
+    Every other table on this page reports a figure computed on the ground.
+    This one is the end-to-end check: each message the spacecraft sent is read
+    back from the broker log as it arrived, and the stored prediction for the
+    same vineyard and day is set next to it.
+
+    `agrees` is null rather than false wherever there is nothing to compare.
+    The campaign deliberately flew days from outside the stored window, and a
+    message carrying no recommendation is the soil half on its own, which the
+    on-board container published separately until image 1.2. Calling either of
+    those a disagreement would be a false alarm, and it is the alarm that
+    matters here.
+    """
+    stored = {(r["pilot_id"], str(r["day"])): r
+              for r in rows(f"""select pilot_id, day, soil_humidity_pct,
+                                       {WATER} as water_status,
+                                       growth_stage, recommendation
+                                from predictions""")}
+
+    out = []
+    for message in rows("""select received_at, payload from fds_messages
+                           order by received_at desc"""):
+        try:
+            onboard = json.loads(message["payload"])
+        except (TypeError, ValueError):
+            continue
+        day = None
+        if onboard.get("timestamp") is not None:
+            day = datetime.fromtimestamp(onboard["timestamp"],
+                                         tz=timezone.utc).date().isoformat()
+        ground = stored.get((onboard.get("pilot_id"), day))
+        if not ground or not onboard.get("recommendation"):
+            agrees = None
+        else:
+            agrees = all(fold(ground[field]) == fold(onboard.get(field))
+                         for field in ("water_status", "growth_stage",
+                                       "recommendation"))
+        out.append({"received_at": plain(message["received_at"]),
+                    "pilot_id": onboard.get("pilot_id"),
+                    "day": day,
+                    "onboard": clean([onboard])[0],
+                    "ground": {k: plain(v) for k, v in ground.items()} if ground else None,
+                    "agrees": agrees})
+    return out
 
 
 @router.get("/api/transmissions")
